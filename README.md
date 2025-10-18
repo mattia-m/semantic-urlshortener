@@ -35,6 +35,11 @@ cd semantic-urlshortener
 
 ### 2. Create .env file
 OPENAI_API_KEY=your-openai-key
+# Optional: override to use an OpenAI-compatible provider
+# e.g. https://api.groq.com/openai/v1, https://openrouter.ai/api/v1, etc.
+OPENAI_BASE_URL=
+# Optional: set a model name supported by your provider (defaults to gpt-3.5-turbo)
+OPENAI_MODEL=
 
 ### 3. Run the service
 ```bash
