@@ -5,10 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
 
 	"github.com/mattia-m/semantic-urlshortener/pkg/keyword"
 	"github.com/mattia-m/semantic-urlshortener/pkg/metadata"
@@ -17,6 +21,8 @@ import (
 	"github.com/joho/godotenv"
 	_ "github.com/mattn/go-sqlite3"
 )
+
+const maxKeywordRetries = 3
 
 type ShortenRequest struct {
 	URL string `json:"url"`
@@ -30,37 +36,56 @@ type ShortenResponse struct {
 type URLService struct {
 	storage *storage.URLStorage
 	keyword *keyword.Generator
+	apiKey  string
 }
 
 func NewURLService() (*URLService, error) {
-	// Load .env file
 	_ = godotenv.Load()
 
-	// Initialize SQLite database
 	db, err := sql.Open("sqlite3", "urls.db")
 	if err != nil {
 		return nil, err
 	}
 
-	// Initialize OpenAI client
 	openaiKey := os.Getenv("OPENAI_API_KEY")
 	if openaiKey == "" {
 		return nil, fmt.Errorf("OPENAI_API_KEY environment variable is required")
 	}
 
-	// Initialize storage
 	urlStorage := storage.NewURLStorage(db)
 	if err := urlStorage.Init(); err != nil {
-		return nil, fmt.Errorf("failed to initialize storage: %v", err)
+		return nil, fmt.Errorf("failed to initialize storage: %w", err)
 	}
 
-	// Initialize keyword generator
 	keywordGen := keyword.NewGenerator(openaiKey)
 
 	return &URLService{
 		storage: urlStorage,
 		keyword: keywordGen,
+		apiKey:  os.Getenv("API_KEY"),
 	}, nil
+}
+
+func (s *URLService) authenticate(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.apiKey == "" {
+			next(w, r)
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		if !strings.HasPrefix(auth, "Bearer ") || strings.TrimPrefix(auth, "Bearer ") != s.apiKey {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *URLService) handleHealth(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(map[string]string{"status": "ok"}); err != nil {
+		slog.Error("failed to write health response", "error", err)
+	}
 }
 
 func (s *URLService) handleShorten(w http.ResponseWriter, r *http.Request) {
@@ -75,30 +100,38 @@ func (s *URLService) handleShorten(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate URL
 	parsedURL, err := url.Parse(req.URL)
-	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
 		http.Error(w, "Invalid URL", http.StatusBadRequest)
 		return
 	}
 
-	// Process URL and generate keyword
-	keyword, err := s.processURL(r.Context(), req.URL)
+	// Check if URL was already shortened
+	existingKeyword, err := s.storage.GetByURL(req.URL)
 	if err != nil {
-		log.Printf("Error processing URL: %v", err)
+		slog.Error("failed to check existing URL", "error", err)
+		http.Error(w, "Failed to process URL", http.StatusInternalServerError)
+		return
+	}
+	if existingKeyword != "" {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(ShortenResponse{Keyword: existingKeyword, URL: req.URL}); err != nil {
+			slog.Error("failed to write response", "error", err)
+		}
+		return
+	}
+
+	kw, err := s.processURL(r.Context(), req.URL)
+	if err != nil {
+		slog.Error("error processing URL", "url", req.URL, "error", err)
 		http.Error(w, "Failed to process URL", http.StatusInternalServerError)
 		return
 	}
 
-	// Prepare response
-	resp := ShortenResponse{
-		Keyword: keyword,
-		URL:     req.URL,
-	}
-
-	// Send response
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(resp)
+	if err := json.NewEncoder(w).Encode(ShortenResponse{Keyword: kw, URL: req.URL}); err != nil {
+		slog.Error("failed to write response", "error", err)
+	}
 }
 
 func (s *URLService) handleRedirect(w http.ResponseWriter, r *http.Request) {
@@ -107,50 +140,90 @@ func (s *URLService) handleRedirect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	keyword := r.URL.Path[1:] // Remove leading slash
+	kw := r.URL.Path[1:] // Remove leading slash
 
-	// Look up URL
-	originalURL, err := s.storage.Get(keyword)
+	// Filter out common non-keyword paths
+	if kw == "" || kw == "favicon.ico" || kw == "robots.txt" {
+		http.NotFound(w, r)
+		return
+	}
+
+	originalURL, err := s.storage.Get(kw)
 	if err != nil {
 		http.Error(w, "URL not found", http.StatusNotFound)
 		return
 	}
 
-	http.Redirect(w, r, originalURL, http.StatusMovedPermanently)
+	http.Redirect(w, r, originalURL, http.StatusFound)
 }
 
 func (s *URLService) processURL(ctx context.Context, inputURL string) (string, error) {
-	// Extract metadata
 	meta, err := metadata.ExtractFromURL(inputURL)
 	if err != nil {
-		return "", fmt.Errorf("failed to extract metadata: %v", err)
+		return "", fmt.Errorf("failed to extract metadata: %w", err)
 	}
 
-	// Generate keyword using OpenAI
-	keyword, err := s.keyword.GenerateKeyword(ctx, meta.Title, meta.Description, meta.Keywords)
-	if err != nil {
-		return "", fmt.Errorf("failed to generate keyword: %v", err)
+	var excluded []string
+	for range maxKeywordRetries {
+		kw, err := s.keyword.GenerateKeyword(ctx, meta.Title, meta.Description, meta.Keywords, excluded)
+		if err != nil {
+			return "", fmt.Errorf("failed to generate keyword: %w", err)
+		}
+
+		if err := s.storage.Store(kw, inputURL); err != nil {
+			slog.Warn("keyword collision, retrying", "keyword", kw, "attempt", len(excluded)+1)
+			excluded = append(excluded, kw)
+			continue
+		}
+
+		return kw, nil
 	}
 
-	// Store in database
-	if err := s.storage.Store(keyword, inputURL); err != nil {
-		return "", fmt.Errorf("failed to store URL: %v", err)
-	}
-
-	return keyword, nil
+	return "", fmt.Errorf("failed to generate unique keyword after %d attempts", maxKeywordRetries)
 }
 
 func main() {
 	service, err := NewURLService()
 	if err != nil {
-		log.Fatalf("Failed to initialize service: %v", err)
+		slog.Error("failed to initialize service", "error", err)
+		os.Exit(1)
+	}
+	defer service.storage.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", service.handleHealth)
+	mux.HandleFunc("/shorten", service.authenticate(service.handleShorten))
+	mux.HandleFunc("/", service.handleRedirect)
+
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
 	}
 
-	http.HandleFunc("/shorten", service.handleShorten)
-	http.HandleFunc("/", service.handleRedirect)
+	srv := &http.Server{
+		Addr:    ":" + port,
+		Handler: mux,
+	}
 
-	log.Println("Server starting on :8080")
-	if err := http.ListenAndServe(":8080", nil); err != nil {
-		log.Fatalf("Server failed to start: %v", err)
+	// Graceful shutdown
+	done := make(chan os.Signal, 1)
+	signal.Notify(done, os.Interrupt, syscall.SIGTERM)
+
+	go func() {
+		slog.Info("server starting", "port", port)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			slog.Error("server failed", "error", err)
+			os.Exit(1)
+		}
+	}()
+
+	<-done
+	slog.Info("shutting down server")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := srv.Shutdown(ctx); err != nil {
+		slog.Error("server shutdown failed", "error", err)
 	}
 }

@@ -3,17 +3,10 @@ package storage
 import (
 	"database/sql"
 	"fmt"
-	"time"
 )
 
 type URLStorage struct {
 	db *sql.DB
-}
-
-type URL struct {
-	Keyword    string
-	OriginalURL string
-	CreatedAt   time.Time
 }
 
 func NewURLStorage(db *sql.DB) *URLStorage {
@@ -37,7 +30,7 @@ func (s *URLStorage) Store(keyword, originalURL string) error {
 	var exists bool
 	err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM urls WHERE keyword = ?)", keyword).Scan(&exists)
 	if err != nil {
-		return fmt.Errorf("failed to check keyword existence: %v", err)
+		return fmt.Errorf("failed to check keyword existence: %w", err)
 	}
 	if exists {
 		return fmt.Errorf("keyword already exists: %s", keyword)
@@ -50,7 +43,7 @@ func (s *URLStorage) Store(keyword, originalURL string) error {
 		originalURL,
 	)
 	if err != nil {
-		return fmt.Errorf("failed to store URL: %v", err)
+		return fmt.Errorf("failed to store URL: %w", err)
 	}
 
 	return nil
@@ -67,7 +60,7 @@ func (s *URLStorage) Get(keyword string) (string, error) {
 		return "", fmt.Errorf("URL not found for keyword: %s", keyword)
 	}
 	if err != nil {
-		return "", fmt.Errorf("failed to get URL: %v", err)
+		return "", fmt.Errorf("failed to get URL: %w", err)
 	}
 
 	return url, nil
@@ -79,12 +72,12 @@ func (s *URLStorage) Delete(keyword string) error {
 		keyword,
 	)
 	if err != nil {
-		return fmt.Errorf("failed to delete URL: %v", err)
+		return fmt.Errorf("failed to delete URL: %w", err)
 	}
 
 	rowsAffected, err := result.RowsAffected()
 	if err != nil {
-		return fmt.Errorf("failed to get rows affected: %v", err)
+		return fmt.Errorf("failed to get rows affected: %w", err)
 	}
 
 	if rowsAffected == 0 {
@@ -92,4 +85,25 @@ func (s *URLStorage) Delete(keyword string) error {
 	}
 
 	return nil
+}
+
+func (s *URLStorage) GetByURL(originalURL string) (string, error) {
+	var keyword string
+	err := s.db.QueryRow(
+		"SELECT keyword FROM urls WHERE original_url = ?",
+		originalURL,
+	).Scan(&keyword)
+
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to get keyword by URL: %w", err)
+	}
+
+	return keyword, nil
+}
+
+func (s *URLStorage) Close() error {
+	return s.db.Close()
 }

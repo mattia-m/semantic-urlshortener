@@ -25,8 +25,6 @@ vendor/
 # Dependency cache
 Gopkg.lock
 Gopkg.toml
-go.sum
-go.mod
 
 # IDE/editor configs
 .vscode/
@@ -40,4 +38,4 @@ go.mod
 
 # Env/config
 .env
-.env.*
+.env

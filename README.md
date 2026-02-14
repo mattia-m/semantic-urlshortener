@@ -1,4 +1,4 @@
-# urlshortener
+# semantic-urlshortener
 
 A minimal URL shortening service written in Go, powered by OpenAI for automatic keyword generation and backed by SQLite for storage.
 

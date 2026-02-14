@@ -1,8 +1,11 @@
 package metadata
 
 import (
+	"context"
+	"errors"
 	"fmt"
-	"log"
+	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -17,42 +20,79 @@ type Metadata struct {
 	URL         string
 }
 
-func ExtractFromURL(url string) (*Metadata, error) {
-	// Create HTTP client with timeout
-	client := &http.Client{
-		Timeout: 10 * time.Second,
+var errPrivateIP = errors.New("URL resolves to a private/loopback address")
+
+func isPrivateIP(ip net.IP) bool {
+	privateRanges := []net.IPNet{
+		{IP: net.IPv4(10, 0, 0, 0), Mask: net.CIDRMask(8, 32)},
+		{IP: net.IPv4(172, 16, 0, 0), Mask: net.CIDRMask(12, 32)},
+		{IP: net.IPv4(192, 168, 0, 0), Mask: net.CIDRMask(16, 32)},
+		{IP: net.IPv4(127, 0, 0, 0), Mask: net.CIDRMask(8, 32)},
+		{IP: net.IPv4(169, 254, 0, 0), Mask: net.CIDRMask(16, 32)},
+	}
+	for _, r := range privateRanges {
+		if r.Contains(ip) {
+			return true
+		}
+	}
+	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
+}
+
+func ExtractFromURL(targetURL string) (*Metadata, error) {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.LookupIP(host)
+			if err != nil {
+				return nil, fmt.Errorf("failed to resolve host: %w", err)
+			}
+			for _, ip := range ips {
+				if isPrivateIP(ip) {
+					return nil, errPrivateIP
+				}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
+		},
 	}
 
-	// Make request
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build request: %v", err)
+	client := &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			return nil
+		},
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)")
+
+	req, err := http.NewRequest("GET", targetURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build request: %w", err)
+	}
+	req.Header.Set("User-Agent", "semantic-urlshortener/1.0")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		log.Printf("Warning: metadata fetch failed for %s: %v", url, err)
-		return &Metadata{
-			Title: url,
-			URL:   url,
-		}, nil
+		return nil, fmt.Errorf("failed to fetch URL: %w", err)
 	}
 	defer resp.Body.Close()
 
-	// Check status code
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 
-	// Read and parse HTML
-	doc, err := html.Parse(resp.Body)
+	limited := io.LimitReader(resp.Body, 5*1024*1024)
+	doc, err := html.Parse(limited)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse HTML: %v", err)
+		return nil, fmt.Errorf("failed to parse HTML: %w", err)
 	}
 
-	// Extract metadata
-	meta := &Metadata{URL: url}
+	meta := &Metadata{URL: targetURL}
 	var f func(*html.Node)
 	f = func(n *html.Node) {
 		if n.Type == html.ElementNode {
@@ -87,14 +127,11 @@ func ExtractFromURL(url string) (*Metadata, error) {
 	}
 	f(doc)
 
-	// If no title found in title tag, try extracting from h1
 	if meta.Title == "" {
 		meta.Title = extractFirstH1(doc)
 	}
-
-	// If still no title, use URL
 	if meta.Title == "" {
-		meta.Title = url
+		meta.Title = targetURL
 	}
 
 	return meta, nil
